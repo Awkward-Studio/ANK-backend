@@ -357,6 +357,35 @@ class ManpowerTestCase(TestCase):
         self.assertEqual(details_response.status_code, 200)
         self.assertEqual(details_response.data["cost_sheet"]["negotiated_rate"], Decimal("5000.00"))
         self.assertEqual(details_response.data["cost_sheet"]["total_estimated_cost"], Decimal("10000.00"))
+        self.assertEqual(
+            details_response.data["download_url"],
+            f"/api/manpower/public/mou/{mou.secure_token}/pdf/",
+        )
+
+        # Freelancers must be able to read the complete unsigned agreement
+        # before they decide whether to accept it.
+        draft_pdf_response = public_mou_pdf_download(
+            factory.get(f'/api/manpower/public/mou/{mou.secure_token}/pdf/'),
+            token=mou.secure_token,
+        )
+        self.assertEqual(draft_pdf_response.status_code, 200)
+        self.assertEqual(draft_pdf_response["Content-Type"], "application/pdf")
+
+        mou.access_code = "482913"
+        mou.save(update_fields=["access_code"])
+        protected_pdf_response = public_mou_pdf_download(
+            factory.get(f'/api/manpower/public/mou/{mou.secure_token}/pdf/'),
+            token=mou.secure_token,
+        )
+        self.assertEqual(protected_pdf_response.status_code, 403)
+        protected_pdf_response = public_mou_pdf_download(
+            factory.get(
+                f'/api/manpower/public/mou/{mou.secure_token}/pdf/',
+                {"code": "482913"},
+            ),
+            token=mou.secure_token,
+        )
+        self.assertEqual(protected_pdf_response.status_code, 200)
 
         signature = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         request = factory.post(
@@ -366,6 +395,7 @@ class ManpowerTestCase(TestCase):
                 'id_type': 'PAN',
                 'id_number': 'ABCDE1234F',
                 'digital_signature': signature,
+                'access_code': '482913',
             },
             format='json',
         )
@@ -384,7 +414,10 @@ class ManpowerTestCase(TestCase):
         self.assertIn("signed_pdf_url", response.data)
         self.assertTrue(response.data["signed_pdf_url"])
         pdf_response = public_mou_pdf_download(
-            factory.get(f'/api/manpower/public/mou/{mou.secure_token}/pdf/'),
+            factory.get(
+                f'/api/manpower/public/mou/{mou.secure_token}/pdf/',
+                {"code": "482913"},
+            ),
             token=mou.secure_token,
         )
         self.assertEqual(pdf_response.status_code, 200)
@@ -760,7 +793,7 @@ class ManpowerTestCase(TestCase):
     def test_signed_allocation_cannot_be_deleted_and_released_link_expires(self):
         from django.urls import resolve
         from rest_framework.test import APIRequestFactory, force_authenticate
-        from .public_views import public_mou_interaction
+        from .public_views import public_mou_interaction, public_mou_pdf_download
         from .views import FreelancerAllocationDetail, release_allocation
 
         allocation = FreelancerAllocation.objects.create(
@@ -795,6 +828,11 @@ class ManpowerTestCase(TestCase):
             token=mou.secure_token,
         )
         self.assertEqual(public_response.status_code, 410)
+        pdf_response = public_mou_pdf_download(
+            APIRequestFactory().get(f"/api/manpower/public/mou/{mou.secure_token}/pdf/"),
+            token=mou.secure_token,
+        )
+        self.assertEqual(pdf_response.status_code, 410)
 
     def test_submitted_actuals_prevent_allocation_release(self):
         from django.utils import timezone

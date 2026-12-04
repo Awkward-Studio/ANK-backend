@@ -478,8 +478,14 @@ def public_mou_pdf_download(request, token):
         mou = MoU.objects.select_related("allocation__freelancer", "allocation__event_department__event", "allocation__event_department__department", "allocation__cost_sheet", "allocation__requirement").get(secure_token=token)
     except (MoU.DoesNotExist, ValueError):
         return HttpResponse("Invalid or expired token", status=404)
-    if mou.status != "accepted":
-        return HttpResponse("MoU PDF is available after acceptance", status=403)
+    if mou.allocation.status == "released":
+        return HttpResponse("This freelancer assignment has been released.", status=410)
+    if mou.expires_at and mou.expires_at < timezone.now():
+        return HttpResponse("MoU link has expired", status=410)
+    expected_code = (mou.access_code or "").strip()
+    provided_code = str(request.query_params.get("code") or "").strip()
+    if expected_code and provided_code != expected_code:
+        return HttpResponse("Access code required or invalid", status=403)
     try:
         pdf_content = generate_mou_pdf(mou)
         filename = f"MoU_{mou.allocation.freelancer.name.replace(' ', '_')}.pdf"
@@ -567,7 +573,10 @@ def public_mou_interaction(request, token):
             "expires_at": mou.expires_at, 
             "requires_access_code": bool(expected_code),
             "signed_pdf_url": f"/api/manpower/public/mou/{token}/pdf/" if mou.status == "accepted" else None,
-            "download_url": f"/api/manpower/public/mou/{token}/pdf/" if mou.status == "accepted" else None,
+            # The freelancer must be able to read the complete agreement before
+            # accepting it. The PDF renderer already shows a pending signature
+            # and date until the MoU is accepted.
+            "download_url": f"/api/manpower/public/mou/{token}/pdf/",
         }
         return Response(data)
     elif request.method == "POST":
