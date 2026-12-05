@@ -130,6 +130,18 @@ class BroadcastCampaignViewSet(viewsets.ModelViewSet):
                 # A repeated completion can be acknowledged, but cannot overwrite it.
                 if recipient.status != "sending":
                     if recipient.status == value["status"] and recipient.wamid == value["wamid"]:
+                        # A later tracking step may discover a non-delivery
+                        # persistence/routing problem after Meta accepted the
+                        # message. Keep the accepted outcome and attach the
+                        # exact warning so reports do not hide it.
+                        update_fields = []
+                        for field in ("error_code", "error_message", "error_details"):
+                            incoming = value[field]
+                            if incoming and getattr(recipient, field) != incoming:
+                                setattr(recipient, field, incoming)
+                                update_fields.append(field)
+                        if update_fields:
+                            recipient.save(update_fields=update_fields)
                         return Response({"ok": True})
                     return Response({"error": "The send result has already been recorded or the send was never started."}, status=409)
                 recipient.status = value["status"]

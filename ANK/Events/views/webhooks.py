@@ -395,18 +395,6 @@ def track_send(request):
         
         # 1. Log the outbound message first. Delivery reporting must not depend
         # on the optional reply-routing map succeeding.
-        # Preserve event conversation history when available.
-        if er and template_wamid:
-            MessageLogger.log_outbound(
-                event_registration=er,
-                content=content or (f"Template: {template_name}" if template_name else "Outbound message"),
-                wa_message_id=template_wamid,
-                message_type=message_type,
-                template_name=template_name,
-                sender_phone_number_id=sender_phone_number_id,
-                campaign_id=campaign_id,
-                metadata=body
-            )
         if template_wamid:
             # Always perform the authoritative delivery-tracking write here.
             # MessageLogger intentionally treats its history write as non-fatal,
@@ -429,6 +417,22 @@ def track_send(request):
                     "event_id": str(er.event_id) if er and er.event_id else body.get("event_id"),
                     "guest_id": str(er.guest_id) if er and er.guest_id else body.get("guest_id"),
                 }
+            )
+
+        # Preserve event conversation history after the authoritative tracking
+        # row exists. In this request path failures must be returned to the
+        # sender, not reduced to server-only log messages.
+        if er and template_wamid:
+            MessageLogger.log_outbound(
+                event_registration=er,
+                content=content or (f"Template: {template_name}" if template_name else "Outbound message"),
+                wa_message_id=template_wamid,
+                message_type=message_type,
+                template_name=template_name,
+                sender_phone_number_id=sender_phone_number_id,
+                campaign_id=campaign_id,
+                metadata=body,
+                raise_on_error=True,
             )
 
         # 2. Create a reply-routing map only when there is event context to
@@ -460,17 +464,28 @@ def track_send(request):
         # accepted, without changing an already-recorded delivery webhook status.
         if campaign_id and body.get("campaign_recipient_id") and template_wamid:
             from MessageTemplates.models import BroadcastRecipient
-            BroadcastRecipient.objects.filter(
+            recipient_repaired = BroadcastRecipient.objects.filter(
                 campaign_id=campaign_id, client_id=str(body["campaign_recipient_id"]),
                 phone=wa_id, campaign__sender_phone_number_id=sender_phone_number_id,
                 status__in=["sending", "unknown"], wamid="",
             ).update(status="sent", wamid=template_wamid, sent_at=dj_tz.now(),
                      error_code="", error_message="", error_details={})
+        else:
+            recipient_repaired = 0
 
-        return JsonResponse({"ok": True, "routing_warning": routing_warning})
+        return JsonResponse({
+            "ok": True,
+            "routing_warning": routing_warning,
+            "recipient_repaired": bool(recipient_repaired),
+        })
     except Exception as e:
         log.exception(f"[track-send] Failed: {e}")
-        return JsonResponse({"ok": False, "error": str(e)}, status=400)
+        return JsonResponse({
+            "ok": False,
+            "error": str(e),
+            "error_type": type(e).__name__,
+            "stage": "delivery_tracking",
+        }, status=400)
 
 @csrf_exempt
 @require_http_methods(["GET"])

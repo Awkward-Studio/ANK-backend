@@ -124,6 +124,7 @@ class MessageLogger:
         metadata: dict = None,
         sender_phone_number_id: str = None,
         campaign_id: str = None,
+        raise_on_error: bool = False,
     ):
         """
         Log an outbound message to ConversationMessage and WhatsAppMessageLog for delivery tracking.
@@ -185,10 +186,11 @@ class MessageLogger:
                         f"[MESSAGE-LOG] Created delivery tracking for wamid={wa_message_id[:30]}..."
                     )
                 except Exception as log_err:
-                    # Non-fatal - don't fail if WhatsAppMessageLog creation fails
                     logger.warning(
                         f"[MESSAGE-LOG] Failed to create delivery tracking: {log_err}"
                     )
+                    if raise_on_error:
+                        raise
 
             # [FIX] Update WaSendMap for Flow Stickiness
             # This ensures that if we send a 'travel' message, the next reply is treated as 'travel'
@@ -254,6 +256,8 @@ class MessageLogger:
 
             except Exception as map_err:
                  logger.warning(f"[MESSAGE-LOG] Failed to update WaSendMap: {map_err}")
+                 if raise_on_error:
+                     raise
 
 
             return msg
@@ -261,6 +265,8 @@ class MessageLogger:
             logger.exception(
                 f"Failed to log outbound message for reg {event_registration.id}: {e}"
             )
+            if raise_on_error:
+                raise
             return None
 
     @staticmethod

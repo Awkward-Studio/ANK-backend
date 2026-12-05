@@ -94,6 +94,21 @@ class BroadcastTrackingTests(APITestCase):
         self.assertEqual(repeated.status_code, 200, repeated.data)
         self.assertTrue(repeated.data["repeated"])
 
+    def test_repeated_completion_attaches_tracking_problem_to_report(self):
+        self.save_roster()
+        self.attempt()
+        self.attempt(operation="finish", status="sent", wamid="wamid.warning")
+        warning = self.attempt(
+            operation="finish", status="sent", wamid="wamid.warning",
+            error_code="TRACKING_PERSISTENCE",
+            error_message="Database rejected the delivery tracking row.",
+            error_details={"stage": "tracking", "error_type": "IntegrityError"},
+        )
+        self.assertEqual(warning.status_code, 200, warning.data)
+        row = next(row for row in self.client.get(self.url).data["logs"] if row["client_id"] == "r0")
+        self.assertEqual(row["error_code"], "TRACKING_PERSISTENCE")
+        self.assertIn("Database rejected", row["status_explanation"])
+
     def test_stale_sending_is_unknown_not_failed(self):
         self.save_roster()
         self.attempt()
@@ -202,6 +217,24 @@ class BroadcastTrackingTests(APITestCase):
         log = WhatsAppMessageLog.objects.get(wamid="wamid.event-send")
         self.assertEqual(log.event_registration_id, "registration-1")
         self.assertEqual(log.campaign_id, self.campaign.id)
+
+    @patch.dict("os.environ", {"DJANGO_RSVP_SECRET": "test-webhook-secret"})
+    @patch("Events.services.message_logger.MessageLogger.log_outbound", side_effect=RuntimeError("conversation insert failed"))
+    @patch("Events.views.webhooks.EventRegistration.objects.filter")
+    def test_event_history_failure_is_returned_with_exact_reason(self, registration_filter, _history_log):
+        registration_filter.return_value.first.return_value = SimpleNamespace(
+            id="registration-1", event_id="event-1", guest_id="guest-1"
+        )
+        self.client.force_authenticate(None)
+        response = self.client.post("/api/webhooks/track-send/", {
+            "wa_id": self.roster[0]["phone"], "template_wamid": "wamid.history-error",
+            "template_name": "c02", "sender_phone_number_id": "sender-1",
+            "event_registration_id": "registration-1", "campaign_id": str(self.campaign.id),
+        }, format="json", HTTP_X_WEBHOOK_TOKEN="test-webhook-secret")
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()["error"], "conversation insert failed")
+        self.assertEqual(response.json()["error_type"], "RuntimeError")
+        self.assertEqual(response.json()["stage"], "delivery_tracking")
 
     @patch.dict("os.environ", {"DJANGO_RSVP_SECRET": "test-webhook-secret"})
     def test_international_e164_recipient_matches_delivery_callback(self):

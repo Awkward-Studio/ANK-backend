@@ -12,7 +12,10 @@ def status_explanation(row):
     if status == "sending":
         return "The send attempt is currently in progress."
     if status == "sent":
-        return "Meta accepted the message, but delivery to the recipient is not confirmed yet."
+        explanation = "Meta accepted the message, but delivery to the recipient is not confirmed yet."
+        if row.get("error_message"):
+            explanation += f" Tracking problem: {row['error_message']}"
+        return explanation
     if status == "delivered":
         return "Meta confirmed delivery to the recipient."
     if status == "read":
