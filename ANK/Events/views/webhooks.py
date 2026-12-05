@@ -393,22 +393,9 @@ def track_send(request):
         if event_registration_id:
             er = EventRegistration.objects.filter(pk=event_registration_id).first()
         
-        # 1. Update/Create WaSendMap for reply routing
-        if template_wamid:
-            WaSendMap.objects.update_or_create(
-                template_wamid=template_wamid,
-                defaults={
-                    "wa_id": wa_id,
-                    "event_registration": er,
-                    "event_id": er.event_id if er else body.get("event_id"),
-                    "sender_phone_number_id": sender_phone_number_id,
-                    "flow_type": flow_type,
-                    "expires_at": dj_tz.now() + timedelta(days=4),
-                }
-            )
-        
-        # 2. [NEW] Log the outbound message for history & status tracking
-        # If we have a registration, use MessageLogger.log_outbound
+        # 1. Log the outbound message first. Delivery reporting must not depend
+        # on the optional reply-routing map succeeding.
+        # Preserve event conversation history when available.
         if er and template_wamid:
             MessageLogger.log_outbound(
                 event_registration=er,
@@ -420,8 +407,12 @@ def track_send(request):
                 campaign_id=campaign_id,
                 metadata=body
             )
-        elif template_wamid:
-            # Standalone message (no registration) - log directly to WhatsAppMessageLog
+        if template_wamid:
+            # Always perform the authoritative delivery-tracking write here.
+            # MessageLogger intentionally treats its history write as non-fatal,
+            # which is useful for conversations but unsafe for campaign reports.
+            # This write must raise so the caller can retry instead of silently
+            # losing delivery tracking.
             WhatsAppMessageLog.objects.update_or_create(
                 wamid=template_wamid,
                 defaults={
@@ -434,8 +425,32 @@ def track_send(request):
                     "body": content,
                     "sender_phone_number_id": sender_phone_number_id,
                     "campaign_id": campaign_id,
+                    "event_registration_id": str(er.id) if er else None,
+                    "event_id": str(er.event_id) if er and er.event_id else body.get("event_id"),
+                    "guest_id": str(er.guest_id) if er and er.guest_id else body.get("guest_id"),
                 }
             )
+
+        # 2. Create a reply-routing map only when there is event context to
+        # route back to. A standalone marketing broadcast has no registration,
+        # and a null-context map adds no routing value.
+        routing_warning = None
+        if template_wamid and (er or body.get("event_id")):
+            try:
+                WaSendMap.objects.update_or_create(
+                    template_wamid=template_wamid,
+                    defaults={
+                        "wa_id": wa_id,
+                        "event_registration": er,
+                        "event_id": er.event_id if er else body.get("event_id"),
+                        "sender_phone_number_id": sender_phone_number_id,
+                        "flow_type": flow_type,
+                        "expires_at": dj_tz.now() + timedelta(days=4),
+                    }
+                )
+            except Exception as routing_error:
+                routing_warning = str(routing_error)
+                log.exception("[track-send] Reply routing map could not be saved")
 
         if qr_ticket_id and template_wamid:
             from MessageTemplates.models import QrTicket
@@ -452,7 +467,7 @@ def track_send(request):
             ).update(status="sent", wamid=template_wamid, sent_at=dj_tz.now(),
                      error_code="", error_message="", error_details={})
 
-        return JsonResponse({"ok": True})
+        return JsonResponse({"ok": True, "routing_warning": routing_warning})
     except Exception as e:
         log.exception(f"[track-send] Failed: {e}")
         return JsonResponse({"ok": False, "error": str(e)}, status=400)
@@ -497,6 +512,7 @@ def message_status_webhook(request):
     wamid = body.get("wamid")
     status = body.get("status")
     recipient_id = _norm_digits(body.get("recipient_id", ""))
+    sender_phone_number_id = body.get("sender_phone_number_id")
     errors = body.get("errors")
 
     valid_statuses = {choice[0] for choice in WhatsAppMessageLog.STATUS_CHOICES}
@@ -507,13 +523,17 @@ def message_status_webhook(request):
     event_at = _ensure_aware(event_at)
 
     with transaction.atomic():
-        msg_log, _ = WhatsAppMessageLog.objects.select_for_update().get_or_create(
+        msg_log, created = WhatsAppMessageLog.objects.select_for_update().get_or_create(
             wamid=wamid,
-            defaults={"recipient_id": recipient_id, "status": status},
+            defaults={
+                "recipient_id": recipient_id,
+                "status": status,
+                "sender_phone_number_id": sender_phone_number_id,
+            },
         )
 
         status_order = {"sent": 1, "delivered": 2, "read": 3, "failed": 4}
-        should_update = status == "failed" or (
+        should_update = created or status == "failed" or (
             msg_log.status != "failed"
             and status_order.get(status, 0) > status_order.get(msg_log.status, 0)
         )
@@ -523,6 +543,9 @@ def message_status_webhook(request):
             if recipient_id:
                 msg_log.recipient_id = recipient_id
                 update_fields.add("recipient_id")
+            if sender_phone_number_id and not msg_log.sender_phone_number_id:
+                msg_log.sender_phone_number_id = sender_phone_number_id
+                update_fields.add("sender_phone_number_id")
             if status == "sent":
                 msg_log.sent_at = event_at
                 update_fields.add("sent_at")

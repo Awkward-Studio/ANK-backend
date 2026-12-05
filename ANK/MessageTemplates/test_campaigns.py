@@ -1,6 +1,8 @@
 import csv
+import importlib
 import io
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import override_settings
@@ -85,6 +87,13 @@ class BroadcastTrackingTests(APITestCase):
         self.assertEqual(self.attempt().status_code, 409)
         self.assertEqual(self.client.get(self.url).data["stats"]["unknown"], 1)
 
+    def test_repeated_begin_is_idempotent_before_meta_send(self):
+        self.save_roster()
+        self.assertEqual(self.attempt().status_code, 200)
+        repeated = self.attempt()
+        self.assertEqual(repeated.status_code, 200, repeated.data)
+        self.assertTrue(repeated.data["repeated"])
+
     def test_stale_sending_is_unknown_not_failed(self):
         self.save_roster()
         self.attempt()
@@ -143,6 +152,21 @@ class BroadcastTrackingTests(APITestCase):
         response = self.client.get(self.url + "export/?scope=failed")
         self.assertEqual(len(list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))), 0)
 
+    def test_report_explains_every_unsent_or_unconfirmed_recipient(self):
+        self.save_roster()
+        self.attempt()
+        self.attempt(operation="finish", status="failed", error_code="131026", error_message="Undeliverable")
+        rows = self.client.get(self.url).data["logs"]
+        failed = next(row for row in rows if row["status"] == "failed")
+        pending = next(row for row in rows if row["status"] == "pending")
+        self.assertEqual(failed["status_explanation"], "Undeliverable")
+        self.assertIn("No send attempt", pending["status_explanation"])
+        exported = list(csv.DictReader(io.StringIO(
+            self.client.get(self.url + "export/?scope=all").content.decode("utf-8-sig")
+        )))
+        pending_csv = next(row for row in exported if row["Status"] == "pending")
+        self.assertIn("No send attempt", pending_csv["Status explanation"])
+
     @patch.dict("os.environ", {"DJANGO_RSVP_SECRET": "test-webhook-secret"})
     def test_track_send_repairs_missing_attempt_completion(self):
         self.save_roster()
@@ -156,6 +180,111 @@ class BroadcastTrackingTests(APITestCase):
         recipient = self.campaign.recipients.get(client_id="r0")
         self.assertEqual(recipient.wamid, "wamid.recovered")
         self.assertEqual(recipient.status, "sent")
+        log = WhatsAppMessageLog.objects.get(wamid="wamid.recovered")
+        self.assertEqual(log.campaign_id, self.campaign.id)
+        self.assertEqual(log.sender_phone_number_id, "sender-1")
+
+    @patch.dict("os.environ", {"DJANGO_RSVP_SECRET": "test-webhook-secret"})
+    @patch("Events.views.webhooks.WaSendMap.objects.update_or_create")
+    @patch("Events.services.message_logger.MessageLogger.log_outbound", return_value=None)
+    @patch("Events.views.webhooks.EventRegistration.objects.filter")
+    def test_event_send_still_writes_authoritative_delivery_log(self, registration_filter, _history_log, _routing_map):
+        registration_filter.return_value.first.return_value = SimpleNamespace(
+            id="registration-1", event_id="event-1", guest_id="guest-1"
+        )
+        self.client.force_authenticate(None)
+        response = self.client.post("/api/webhooks/track-send/", {
+            "wa_id": self.roster[0]["phone"], "template_wamid": "wamid.event-send",
+            "template_name": "c02", "sender_phone_number_id": "sender-1",
+            "event_registration_id": "registration-1", "campaign_id": str(self.campaign.id),
+        }, format="json", HTTP_X_WEBHOOK_TOKEN="test-webhook-secret")
+        self.assertEqual(response.status_code, 200, response.content)
+        log = WhatsAppMessageLog.objects.get(wamid="wamid.event-send")
+        self.assertEqual(log.event_registration_id, "registration-1")
+        self.assertEqual(log.campaign_id, self.campaign.id)
+
+    @patch.dict("os.environ", {"DJANGO_RSVP_SECRET": "test-webhook-secret"})
+    def test_international_e164_recipient_matches_delivery_callback(self):
+        international = [{"id": "uk-1", "name": "UK Guest", "phone": "+447911123456"}]
+        created = self.client.post("/api/whatsapp/campaigns/", {
+            "name": "International", "template_name": "c02",
+            "sender_phone_number_id": "sender-1", "recipients": international,
+        }, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        campaign_id = created.data["id"]
+        attempt_url = f"/api/whatsapp/campaigns/{campaign_id}/recipient-attempt/"
+        self.assertEqual(self.client.post(attempt_url, {
+            "client_id": "uk-1", "operation": "begin", "phone": "447911123456",
+            "sender_phone_number_id": "sender-1",
+        }, format="json").status_code, 200)
+        self.assertEqual(self.client.post(attempt_url, {
+            "client_id": "uk-1", "operation": "finish", "status": "sent",
+            "wamid": "wamid.international",
+        }, format="json").status_code, 200)
+        self.client.force_authenticate(None)
+        delivered = self.client.post("/api/webhooks/message-status/", {
+            "wamid": "wamid.international", "recipient_id": "+447911123456",
+            "sender_phone_number_id": "sender-1", "status": "delivered",
+        }, format="json", HTTP_X_WEBHOOK_TOKEN="test-webhook-secret")
+        self.assertEqual(delivered.status_code, 200, delivered.content)
+        self.client.force_authenticate(self.user)
+        detail = self.client.get(f"/api/whatsapp/campaigns/{campaign_id}/").data
+        self.assertEqual(detail["stats"]["delivered"], 1)
+        self.assertEqual(detail["logs"][0]["recipient_id"], "447911123456")
+
+    @patch.dict("os.environ", {"DJANGO_RSVP_SECRET": "test-webhook-secret"})
+    def test_status_callback_creates_sender_aware_timestamped_log(self):
+        self.client.force_authenticate(None)
+        response = self.client.post("/api/webhooks/message-status/", {
+            "wamid": "wamid.callback-first", "recipient_id": self.roster[0]["phone"],
+            "sender_phone_number_id": "sender-1", "status": "delivered",
+            "timestamp": "2026-12-05T12:00:00+05:30",
+        }, format="json", HTTP_X_WEBHOOK_TOKEN="test-webhook-secret")
+        self.assertEqual(response.status_code, 200, response.content)
+        log = WhatsAppMessageLog.objects.get(wamid="wamid.callback-first")
+        self.assertEqual(log.sender_phone_number_id, "sender-1")
+        self.assertEqual(log.status, "delivered")
+        self.assertIsNotNone(log.delivered_at)
+
+    def test_report_uses_unique_wamid_when_early_callback_has_no_sender(self):
+        self.save_roster()
+        self.attempt()
+        self.attempt(operation="finish", status="sent", wamid="wamid.senderless")
+        WhatsAppMessageLog.objects.create(
+            wamid="wamid.senderless", recipient_id=self.roster[0]["phone"],
+            sender_phone_number_id=None, status="read", read_at=timezone.now(),
+        )
+        detail = self.client.get(self.url).data
+        self.assertEqual(detail["stats"]["read"], 1)
+        self.assertEqual(detail["stats"]["sent"], 0)
+
+    def test_reconcile_restores_accepted_log_without_inventing_delivery(self):
+        self.save_roster()
+        self.attempt()
+        self.attempt(operation="finish", status="sent", wamid="wamid.accepted-only")
+        self.assertFalse(WhatsAppMessageLog.objects.filter(wamid="wamid.accepted-only").exists())
+        response = self.client.post(self.url + "reconcile/", {}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        log = WhatsAppMessageLog.objects.get(wamid="wamid.accepted-only")
+        self.assertEqual(log.status, "sent")
+        self.assertEqual(log.campaign_id, self.campaign.id)
+        self.assertEqual(log.sender_phone_number_id, "sender-1")
+
+    def test_data_repair_restores_accepted_log_without_inventing_delivery(self):
+        from django.apps import apps
+
+        self.save_roster()
+        self.attempt()
+        self.attempt(operation="finish", status="sent", wamid="wamid.migration-repair")
+        repair = importlib.import_module(
+            "MessageTemplates.migrations.0016_repair_broadcast_delivery_logs"
+        )
+        repair.restore_accepted_broadcast_logs(apps, None)
+        log = WhatsAppMessageLog.objects.get(wamid="wamid.migration-repair")
+        self.assertEqual(log.status, "sent")
+        self.assertEqual(log.recipient_id, self.roster[0]["phone"])
+        self.assertIsNone(log.delivered_at)
+        self.assertEqual(self.client.get(self.url).data["stats"]["sent"], 1)
 
     def test_flow_start_is_not_counted_as_meta_acceptance(self):
         self.save_roster()

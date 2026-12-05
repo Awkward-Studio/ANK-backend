@@ -6,6 +6,7 @@ import os
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import serializers, viewsets
@@ -17,6 +18,7 @@ from rest_framework.pagination import PageNumberPagination
 from MessageTemplates.models import BroadcastCampaign, BroadcastRecipient
 from MessageTemplates.serializers import BroadcastCampaignSerializer, BroadcastRecipientInputSerializer
 from MessageTemplates.services.campaign_reporting import campaign_rows, campaign_stats, campaign_summary_stats
+from Events.models.whatsapp_message_log import WhatsAppMessageLog
 
 
 class CampaignAttemptPermission(BasePermission):
@@ -110,10 +112,15 @@ class BroadcastCampaignViewSet(viewsets.ModelViewSet):
             if not recipient:
                 return Response({"error": "Save the complete recipient list before sending."}, status=409)
             if value["operation"] == "begin":
-                if recipient.status != "pending":
-                    return Response({"error": "This recipient has already been attempted. Verify the recorded result before resending.", "recipient_status": recipient.status, "wamid": recipient.wamid}, status=409)
                 if request.data.get("phone") != recipient.phone or request.data.get("sender_phone_number_id") != campaign.sender_phone_number_id:
                     return Response({"error": "Recipient or sender does not match this campaign."}, status=400)
+                # The caller does not contact Meta until this response arrives.
+                # A repeated begin therefore means the first response was lost,
+                # and acknowledging it is safe and prevents a false 409.
+                if recipient.status == "sending" and not recipient.wamid:
+                    return Response({"ok": True, "repeated": True})
+                if recipient.status != "pending":
+                    return Response({"error": "This recipient has already been attempted. Verify the recorded result before resending.", "recipient_status": recipient.status, "wamid": recipient.wamid}, status=409)
                 recipient.status = "sending"
                 recipient.attempted_at = timezone.now()
                 recipient.parameters = value["parameters"]
@@ -140,6 +147,42 @@ class BroadcastCampaignViewSet(viewsets.ModelViewSet):
                 campaign.save(update_fields=["status"])
         return Response({"ok": True})
 
+    @action(detail=True, methods=["post"])
+    def reconcile(self, request, pk=None):
+        """Restore honest accepted-message logs from the durable recipient roster."""
+        campaign = self.get_object()
+        accepted = list(campaign.recipients.exclude(wamid=""))
+        if not accepted:
+            return Response({"ok": True, "created": 0, "linked": 0})
+
+        wamids = [recipient.wamid for recipient in accepted]
+        existing = set(
+            WhatsAppMessageLog.objects.filter(wamid__in=wamids).values_list("wamid", flat=True)
+        )
+        missing = [recipient for recipient in accepted if recipient.wamid not in existing]
+        WhatsAppMessageLog.objects.bulk_create(
+            [
+                WhatsAppMessageLog(
+                    campaign=campaign,
+                    wamid=recipient.wamid,
+                    recipient_id=recipient.phone,
+                    sender_phone_number_id=campaign.sender_phone_number_id,
+                    status="sent",
+                    sent_at=recipient.sent_at or recipient.attempted_at or timezone.now(),
+                    message_type="template",
+                    template_name=campaign.template_name or None,
+                    guest_name=recipient.name or None,
+                    direction="outbound",
+                )
+                for recipient in missing
+            ],
+            ignore_conflicts=True,
+        )
+        linked = WhatsAppMessageLog.objects.filter(wamid__in=wamids).filter(
+            Q(campaign__isnull=True) | Q(sender_phone_number_id__isnull=True) | Q(sender_phone_number_id="")
+        ).update(campaign=campaign, sender_phone_number_id=campaign.sender_phone_number_id)
+        return Response({"ok": True, "created": len(missing), "linked": linked})
+
     @action(detail=True, methods=["get"], url_path="export")
     def export(self, request, pk=None):
         scope = request.query_params.get("scope", "all")
@@ -151,7 +194,7 @@ class BroadcastCampaignViewSet(viewsets.ModelViewSet):
             rows = [row for row in rows if row["status"] == "failed"]
         output = io.StringIO(newline="")
         writer = csv.writer(output, quoting=csv.QUOTE_ALL)
-        writer.writerow(["Campaign ID", "Campaign", "Template", "Sender ID", "Recipient ID", "Phone", "Name", "Status", "Outcome source", "Meta accepted", "Error code", "Error reason", "WhatsApp message ID", "Attempted at", "Accepted at", "Delivered at", "Read at", "Failed at", "Body parameters", "Error details"])
+        writer.writerow(["Campaign ID", "Campaign", "Template", "Sender ID", "Recipient ID", "Phone", "Name", "Status", "Status explanation", "Outcome source", "Meta accepted", "Error code", "Error reason", "WhatsApp message ID", "Attempted at", "Accepted at", "Delivered at", "Read at", "Failed at", "Body parameters", "Error details"])
         def safe(value):
             text = "" if value is None else str(value)
             # Prevent spreadsheet formula execution in user-controlled cells.
@@ -161,7 +204,7 @@ class BroadcastCampaignViewSet(viewsets.ModelViewSet):
         for row in rows:
             writer.writerow([safe(value) for value in (
                 campaign.id, campaign.name, campaign.template_name, campaign.sender_phone_number_id,
-                row["id"], row["recipient_id"], row.get("guest_name"), row["status"], row.get("outcome_source", "message_tracking"),
+                row["id"], row["recipient_id"], row.get("guest_name"), row["status"], row.get("status_explanation"), row.get("outcome_source", "message_tracking"),
                 "yes" if row.get("wamid") else "no" if row["status"] in ("pending", "failed") else "unknown", row.get("error_code"), row.get("error_message"), row.get("wamid"),
                 row.get("attempted_at"), row.get("sent_at"), row.get("delivered_at"), row.get("read_at"), row.get("failed_at"),
                 json.dumps(row.get("body_parameters", []), ensure_ascii=False), json.dumps(row.get("error_details", {}), ensure_ascii=False),

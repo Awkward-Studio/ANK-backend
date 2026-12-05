@@ -5,15 +5,39 @@ from Events.serializers.whatsapp_message_log_serializer import WhatsAppMessageLo
 from Events.models.whatsapp_message_log import WhatsAppMessageLog
 
 
+def status_explanation(row):
+    status = row.get("status")
+    if status == "pending":
+        return "No send attempt was recorded for this recipient."
+    if status == "sending":
+        return "The send attempt is currently in progress."
+    if status == "sent":
+        return "Meta accepted the message, but delivery to the recipient is not confirmed yet."
+    if status == "delivered":
+        return "Meta confirmed delivery to the recipient."
+    if status == "read":
+        return "Meta confirmed that the recipient read the message."
+    if status == "failed":
+        return row.get("error_message") or "Meta reported a failure without a reason."
+    if status == "unknown":
+        return row.get("error_message") or "The send started, but no final result was recorded. Verify before resending."
+    if status == "flow_started":
+        return "The automation started; individual message delivery is tracked separately."
+    if status == "not_recorded":
+        return row.get("error_message") or "Historical recipient details and send outcome were not recorded."
+    return row.get("error_message") or "No status explanation is available."
+
+
 def campaign_rows(campaign):
     if hasattr(campaign, "_report_rows"):
         return campaign._report_rows
     recipients = list(campaign.recipients.all())
     if recipients:
         wamids = [recipient.wamid for recipient in recipients if recipient.wamid]
-        logs = {log.wamid: log for log in WhatsAppMessageLog.objects.filter(
-            wamid__in=wamids, sender_phone_number_id=campaign.sender_phone_number_id,
-        )}
+        # WAMIDs are globally unique. Status callbacks can arrive before the
+        # initial tracking write, so older callback-created rows may not yet
+        # have a sender ID. Do not hide valid delivery results for that reason.
+        logs = {log.wamid: log for log in WhatsAppMessageLog.objects.filter(wamid__in=wamids)}
         rows = []
         for recipient in recipients:
             row = {
@@ -46,6 +70,8 @@ def campaign_rows(campaign):
                      "outcome_source": "not_recorded", "status": "not_recorded", "wamid": "", "error_code": "",
                      "error_message": "Historical recipient details and send outcome were not recorded.",
                      "error_details": {}, "sent_at": None})
+    for row in rows:
+        row["status_explanation"] = status_explanation(row)
     campaign._report_rows = rows
     return rows
 
@@ -76,7 +102,6 @@ def campaign_summary_stats(campaigns):
     ids = list(summaries)
     matched_log = WhatsAppMessageLog.objects.filter(
         wamid=OuterRef("wamid"), recipient_id=OuterRef("phone"),
-        sender_phone_number_id=OuterRef("campaign__sender_phone_number_id"),
     ).order_by()
     recipients = BroadcastRecipient.objects.filter(campaign_id__in=ids).annotate(
         effective_status=Coalesce(Subquery(matched_log.values("status")[:1]), Case(
