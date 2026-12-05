@@ -101,6 +101,21 @@ class WhatsAppInboxTests(TestCase):
         self.assertFalse(self.thread().json()["service_window"]["in_window"])
         self.assertFalse(WhatsAppWebhookReceipt.objects.exclude(state="completed").exists())
 
+    def test_recent_pre_onboarding_history_does_not_open_service_window(self):
+        past = timezone.now() - timedelta(minutes=5)
+        self.webhook("history", history=[{"threads": [{
+            "context": {"wa_id": self.phone, "user_id": self.peer},
+            "messages": [{"id": "before-onboarding", "from": self.phone, "timestamp": str(int(past.timestamp())),
+                          "type": "text", "text": {"body": "Previous conversation"}}],
+        }]}])
+        call_command("process_whatsapp_inbox", stdout=StringIO())
+        thread = self.thread().json()
+        self.assertEqual(thread["messages"][0]["wa_message_id"], "before-onboarding")
+        self.assertFalse(thread["service_window"]["in_window"])
+
+        self.incoming("after-onboarding")
+        self.assertTrue(self.thread().json()["service_window"]["in_window"])
+
     def test_stale_edit_cannot_restore_revoked_echo(self):
         now = int(timezone.now().timestamp())
         echo = {"to_user_id": self.peer, "id": "original", "timestamp": str(now)}

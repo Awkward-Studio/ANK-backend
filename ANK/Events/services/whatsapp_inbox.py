@@ -51,9 +51,13 @@ def resolve_contact(sender_id, peer):
 
 def service_window(queryset):
     now = clock.now()
-    last = queryset.filter(direction="inbound", message_at__lte=now).order_by("-message_at").values_list(
-        "message_at", flat=True
-    ).first()
+    last = (
+        queryset.filter(direction="inbound", message_at__lte=now)
+        .exclude(source="history")
+        .order_by("-message_at")
+        .values_list("message_at", flat=True)
+        .first()
+    )
     seconds = max(0, int((last + timedelta(hours=24) - now).total_seconds())) if last else 0
     return {"in_window": seconds > 0, "last_inbound": last, "remaining_seconds": seconds}
 
