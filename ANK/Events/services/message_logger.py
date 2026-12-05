@@ -70,33 +70,44 @@ class MessageLogger:
                     # Store standardized E164 format for consistency with frontend
                     recipient_id = _norm_digits(phone)
 
-                    WhatsAppMessageLog.objects.update_or_create(
-                        wamid=wa_message_id,
-                        defaults={
-                            "recipient_id": recipient_id,
-                            "status": "received",
-                            "sent_at": timezone.now(),
-                            "event_registration_id": str(event_registration.id),
-                            "event_id": str(event_registration.event_id)
-                            if event_registration.event_id
-                            else None,
-                            "template_name": None,
-                            "flow_type": _normalize_flow_type(message_type) or "custom",
-                            "message_type": _normalize_message_type(message_type),
-                            "guest_id": str(event_registration.guest_id)
-                            if event_registration.guest_id
-                            else None,
-                            "guest_name": getattr(
-                                event_registration.guest, "name", None
-                            ),
-                            "direction": "inbound",
-                            "body": content,
-                            "media_url": media_url,
-                            "media_type": media_type,
-                            "media_id": media_id,
-                            "sender_phone_number_id": sender_phone_number_id,
-                        },
+                    canonical = WhatsAppMessageLog.objects.filter(
+                        wamid=wa_message_id, sender_phone_number_id=sender_phone_number_id, source="guest",
                     )
+                    if canonical.exists():
+                        canonical.filter(event_id__isnull=True).update(
+                            event_registration_id=str(event_registration.id),
+                            event_id=str(event_registration.event_id),
+                            guest_id=str(event_registration.guest_id),
+                            guest_name=getattr(event_registration.guest, "name", None),
+                        )
+                    else:
+                        WhatsAppMessageLog.objects.update_or_create(
+                            wamid=wa_message_id,
+                            defaults={
+                                "recipient_id": recipient_id,
+                                "status": "received",
+                                "sent_at": timezone.now(),
+                                "event_registration_id": str(event_registration.id),
+                                "event_id": str(event_registration.event_id)
+                                if event_registration.event_id
+                                else None,
+                                "template_name": None,
+                                "flow_type": _normalize_flow_type(message_type) or "custom",
+                                "message_type": _normalize_message_type(message_type),
+                                "guest_id": str(event_registration.guest_id)
+                                if event_registration.guest_id
+                                else None,
+                                "guest_name": getattr(
+                                    event_registration.guest, "name", None
+                                ),
+                                "direction": "inbound",
+                                "body": content,
+                                "media_url": media_url,
+                                "media_type": media_type,
+                                "media_id": media_id,
+                                "sender_phone_number_id": sender_phone_number_id,
+                            },
+                        )
                 except Exception as log_err:
                      logger.warning(f"[LOG-INBOUND] Failed to create history log: {log_err}")
 

@@ -54,6 +54,10 @@ def root(_request):
     return JsonResponse({"ok": True, "service": "ank-backend"})
 
 
+from Events.views.whatsapp_inbox import (
+    InboxMediaView, InboxRegistrationView, InboxSendView, InboxThreadsView, InboxThreadView, InboxSyncRequestView, WhatsAppSendAccessView, inbox_webhook,
+)
+
 urlpatterns = [
     path("", root),
     path("admin/", admin.site.urls),
@@ -120,3 +124,17 @@ if settings.DEBUG or getattr(settings, "SERVE_MEDIA_FILES", False):
         re_path(r'^media/(?P<path>.*)$', serve, {'document_root': settings.MEDIA_ROOT}),
     ]
 
+
+
+
+urlpatterns += [
+    path("api/webhooks/whatsapp-inbox/", inbox_webhook),
+    path("api/whatsapp/send-access/", WhatsAppSendAccessView.as_view()),
+    path("api/whatsapp/inbox/media/<uuid:message_id>/", InboxMediaView.as_view()),
+    path("api/whatsapp/inbox/<str:sender_id>/threads/", InboxThreadsView.as_view()),
+    path("api/whatsapp/inbox/<str:sender_id>/sync/", InboxSyncRequestView.as_view()),
+    path("api/whatsapp/inbox/<str:sender_id>/registration/<uuid:event_id>/<uuid:registration_id>/",
+         InboxRegistrationView.as_view()),
+    path("api/whatsapp/inbox/<str:sender_id>/thread/<str:peer>/", InboxThreadView.as_view()),
+    path("api/whatsapp/inbox/<str:sender_id>/thread/<str:peer>/send/", InboxSendView.as_view()),
+]

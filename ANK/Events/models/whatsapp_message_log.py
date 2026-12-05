@@ -14,8 +14,10 @@ class WhatsAppMessageLog(models.Model):
 
     STATUS_CHOICES = (
         ("pending", "Pending"),
+        ("unknown", "Outcome unknown"),
         ("sending", "Sending"),
         ("sent", "Sent"),
+        ("received", "Received"),
         ("delivered", "Delivered"),
         ("read", "Read"),
         ("failed", "Failed"),
@@ -37,8 +39,8 @@ class WhatsAppMessageLog(models.Model):
     # Message identifiers
     wamid = models.CharField(max_length=255, unique=True, db_index=True)
     recipient_id = models.CharField(
-        max_length=50, db_index=True
-    )  # Phone number (digits only)
+        max_length=135, db_index=True
+    )  # E.164 digits or business-scoped user ID
     
     # Multi-number support: Track which of OUR numbers sent/received this message
     sender_phone_number_id = models.CharField(
@@ -48,6 +50,12 @@ class WhatsAppMessageLog(models.Model):
         db_index=True,
         help_text="Phone Number ID of the sender (which of OUR numbers sent/received this)"
     )
+
+    source = models.CharField(max_length=16, blank=True)
+    provider_at = models.DateTimeField(null=True)
+    reply_to_wamid = models.CharField(max_length=255, blank=True)
+    media_filename = models.CharField(max_length=255, blank=True)
+    change_at = models.DateTimeField(null=True)
 
     # Status tracking
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="sent")
