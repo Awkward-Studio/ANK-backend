@@ -44,7 +44,7 @@ def _get_credentials(phone_number_id: Optional[str] = None) -> tuple:
                 is_active=True
             ).first()
             if phone:
-                token = phone.get_access_token(allow_env_fallback=phone_number_id == WABA_PHONE_ID)
+                token = phone.get_access_token()
                 if token:
                     logger.info(f"[WA-CREDS] Using DB credentials for {phone_number_id}")
                     return (token, phone.phone_number_id)
@@ -67,10 +67,6 @@ def _get_credentials(phone_number_id: Optional[str] = None) -> tuple:
     except Exception as e:
         logger.warning(f"[WA-CREDS] DB lookup failed: {e}, falling back to env")
     
-    # A caller that named a sender must never send using another number.
-    if phone_number_id and phone_number_id != WABA_PHONE_ID:
-        raise WhatsAppError("The selected WhatsApp number has no active credentials.")
-
     # Fallback to env vars (backward compatibility)
     if not WABA_TOKEN or not WABA_PHONE_ID:
         raise WhatsAppError("No credentials available (DB or env)")

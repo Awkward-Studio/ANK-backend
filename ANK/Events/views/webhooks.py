@@ -7,6 +7,7 @@ from datetime import datetime, timezone as tz
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.http import HttpResponseBadRequest, HttpResponseForbidden, JsonResponse
 from django.utils import timezone as dj_tz
 from django.views.decorators.csrf import csrf_exempt
@@ -58,40 +59,6 @@ def _get_header_token(request):
 
 def _get_secret():
     return os.getenv("DJANGO_RSVP_SECRET")
-
-
-def _message_logs_for_user(request):
-    # Server integrations retain the shared secret path. Browser calls get
-    # a queryset scoped by the verified staff user's event assignments.
-    logs = WhatsAppMessageLog.objects.all()
-    secret = _get_secret()
-    if secret and _get_header_token(request) == secret:
-        return logs
-    from Departments.permissions import PermissionChecker
-    from rest_framework.exceptions import AuthenticationFailed
-    from rest_framework_simplejwt.authentication import JWTAuthentication
-
-    try:
-        result = JWTAuthentication().authenticate(request)
-    except AuthenticationFailed:
-        return None
-    if not result:
-        return None
-    user = result[0]
-    if user.role in {"admin", "super_admin"}:
-        return logs
-    if user.role in {"department_head", "staff"}:
-        allowed_events = PermissionChecker.get_user_accessible_events(user)
-        registrations = EventRegistration.objects.filter(event__in=allowed_events)
-        from django.db.models import CharField, Q
-        from django.db.models.functions import Cast
-        return logs.filter(
-            Q(event_id__in=allowed_events.annotate(key=Cast("pk", CharField())).values("key"))
-            | Q(event_id__isnull=True, event_registration_id__in=registrations.annotate(
-                key=Cast("pk", CharField()),
-            ).values("key"))
-        )
-    return None
 
 
 @csrf_exempt
@@ -213,7 +180,7 @@ def whatsapp_rsvp(request):
     media_id = body.get("media_id")
     media_type = body.get("media_type")
 
-    log.info("[WEBHOOK-IN] Sender %s, message %s", to_phone_number_id, wamid)
+    log.info(f"[WEBHOOK-IN] From: {wa_id_raw} | Text: '{raw_status}' | ToNumberID: {to_phone_number_id} | WAMID: {wamid}")
 
     # 1. Resolve Registration Context
     er = None
@@ -227,31 +194,66 @@ def whatsapp_rsvp(request):
     template_wamid = body.get("template_wamid")
     if not er and template_wamid:
         latest_map = WaSendMap.objects.filter(
-            template_wamid=template_wamid, wa_id=wa_digits,
-            sender_phone_number_id=to_phone_number_id,
+            template_wamid=template_wamid, 
             expires_at__gt=dj_tz.now()
         ).order_by("-created_at").first()
         if latest_map:
             er = latest_map.event_registration
             log.info(f"[WEBHOOK-RESOLVE] Found via template_wamid context '{template_wamid}': {er.id if er else 'Map found but no er'}")
 
-    # Route by the exact sender and recipient. Registration context from another
-    # sender must never receive this number's reply.
-    if not er and wa_digits and to_phone_number_id:
-        latest_map = WaSendMap.objects.filter(
-            wa_id=wa_digits, sender_phone_number_id=to_phone_number_id,
-            expires_at__gt=dj_tz.now(),
-        ).exclude(event_registration=None).order_by("-created_at").first()
-        er = latest_map.event_registration if latest_map else None
+    # 3. Match by Phone Number (Last 10 digits suffix)
+    search_suffix = wa_digits[-10:] if len(wa_digits) >= 10 else wa_digits
+    if not er and search_suffix:
+        map_qs = WaSendMap.objects.filter(
+            wa_id__endswith=search_suffix,
+            expires_at__gt=dj_tz.now()
+        )
+        latest_map = (
+            map_qs.exclude(event_registration=None).order_by("-created_at").first()
+            or map_qs.order_by("-created_at").first()
+        )
+        
+        if latest_map:
+            er = latest_map.event_registration
+            log.info(f"[WEBHOOK-RESOLVE] Found via WaSendMap suffix '{search_suffix}': {er.id if er else 'Map found but no er'}")
+        
+        if not er:
+            # BROAD SEARCH: Try to find any registration where the guest's phone ends with our suffix
+            # We use __contains to handle cases where there might be spaces or other characters in the DB
+            er = EventRegistration.objects.filter(
+                guest__phone__contains=search_suffix
+            ).order_by("-created_at").first()
+            if er: log.info(f"[WEBHOOK-RESOLVE] Found via Guest Phone contains '{search_suffix}': {er.id}")
+
+    # 4. LAST RESORT: Find registration via active FlowSession for this phone
+    if not er and search_suffix:
+        _active_fs = (
+            FlowSession.objects
+            .filter(registration__guest__phone__endswith=search_suffix, status='WAITING_FOR_INPUT')
+            .select_related('registration')
+            .order_by("-last_interaction")
+            .first()
+        )
+        if _active_fs:
+            er = _active_fs.registration
+            log.info(f"[WEBHOOK-RESOLVE] Found via active FlowSession for phone '{search_suffix}': reg {er.id}")
 
     if not er:
         log.warning(f"[WEBHOOK] Could not resolve registration for phone {wa_digits}. Logging as standalone message.")
         
+        # [NEW] Try to find the Guest anyway to at least get a name for the standalone log
         guest_name = None
         guest_id = None
+        if search_suffix:
+            from Guest.models import Guest
+            guest = Guest.objects.filter(phone__contains=search_suffix).first()
+            if guest:
+                guest_name = guest.name
+                guest_id = str(guest.id)
+                log.info(f"[WEBHOOK-RESOLVE] Found Guest '{guest_name}' (ID: {guest_id}) but no active registration.")
 
         # Log as standalone message
-        if wa_digits and not (wamid and WhatsAppMessageLog.objects.filter(wamid=wamid).exists()):
+        if wa_digits:
             WhatsAppMessageLog.objects.update_or_create(
                 wamid=wamid or f"inbound_{wa_digits}_{dj_tz.now().timestamp()}",
                 defaults={
@@ -286,6 +288,21 @@ def whatsapp_rsvp(request):
                     .order_by("-last_interaction")
                     .first()
                 )
+                if not waiting_flow_session and search_suffix:
+                    waiting_flow_session = (
+                        FlowSession.objects
+                        .select_for_update(skip_locked=True)
+                        .filter(
+                            registration__guest__phone__endswith=search_suffix,
+                            status='WAITING_FOR_INPUT',
+                        )
+                        .order_by("-last_interaction")
+                        .first()
+                    )
+                    if waiting_flow_session:
+                        er = waiting_flow_session.registration
+                        log.info(f"[WEBHOOK-FLOW] Corrected registration via phone fallback: {er.id}")
+
                 if waiting_flow_session:
                     flow_input = button_id or raw_status
                     log.info(f"[WEBHOOK-FLOW] Delegating '{flow_input}' to Flow {waiting_flow_session.flow.name}")
@@ -335,7 +352,7 @@ def whatsapp_rsvp(request):
         sender_phone_number_id=to_phone_number_id,
     )
 
-    try: WaSendMap.objects.filter(wa_id=wa_digits, event_registration=er).update(consumed_at=dj_tz.now())
+    try: WaSendMap.objects.filter(wa_id__endswith=wa_digits[-10:], event_registration=er).update(consumed_at=dj_tz.now())
     except: pass
 
     return JsonResponse({"ok": True})
@@ -450,7 +467,7 @@ def resolve_wa(request, wa_id):
     wa_digits = _norm_digits(wa_id)
     sender_phone_number_id = request.GET.get("sender_phone_number_id")
 
-    qs = WaSendMap.objects.filter(wa_id=wa_digits, expires_at__gt=dj_tz.now())
+    qs = WaSendMap.objects.filter(wa_id__endswith=wa_digits[-10:], expires_at__gt=dj_tz.now())
     if sender_phone_number_id:
         qs = qs.filter(sender_phone_number_id=sender_phone_number_id)
 
@@ -482,16 +499,9 @@ def message_status_webhook(request):
     recipient_id = _norm_digits(body.get("recipient_id", ""))
     errors = body.get("errors")
 
-    if not wamid or status not in {"sent", "delivered", "read", "failed"}:
+    valid_statuses = {choice[0] for choice in WhatsAppMessageLog.STATUS_CHOICES}
+    if not wamid or status not in valid_statuses:
         return JsonResponse({"ok": False, "error": "Missing wamid or invalid status"}, status=400)
-    sender_id = body.get("sender_phone_number_id")
-    callback_id = (body.get("status_payload") or {}).get("biz_opaque_callback_data") or ""
-    if sender_id and callback_id.startswith("ank-inbox:"):
-        from Events.views.whatsapp_inbox import bind_sent_message
-        try:
-            bind_sent_message(sender_id, uuid.UUID(callback_id.split(":", 1)[1]), wamid)
-        except ValueError:
-            pass
 
     event_at = parse_datetime(str(body.get("timestamp") or "")) or dj_tz.now()
     event_at = _ensure_aware(event_at)
@@ -499,12 +509,9 @@ def message_status_webhook(request):
     with transaction.atomic():
         msg_log, _ = WhatsAppMessageLog.objects.select_for_update().get_or_create(
             wamid=wamid,
-            defaults={"recipient_id": recipient_id or body.get("recipient_user_id") or "",
-                      "sender_phone_number_id": sender_id, "status": "pending"},
+            defaults={"recipient_id": recipient_id, "status": status},
         )
 
-        if sender_id and msg_log.sender_phone_number_id and sender_id != msg_log.sender_phone_number_id:
-            return JsonResponse({"ok": False, "error": "Status sender mismatch"}, status=409)
         status_order = {"sent": 1, "delivered": 2, "read": 3, "failed": 4}
         should_update = status == "failed" or (
             msg_log.status != "failed"
@@ -513,7 +520,7 @@ def message_status_webhook(request):
         if should_update:
             msg_log.status = status
             update_fields = {"status"}
-            if recipient_id and not msg_log.recipient_id:
+            if recipient_id:
                 msg_log.recipient_id = recipient_id
                 update_fields.add("recipient_id")
             if status == "sent":
@@ -605,10 +612,11 @@ def message_status_lookup(request):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def message_logs(request):
-    queryset = _message_logs_for_user(request)
-    if queryset is None:
-        return JsonResponse({"detail": "WhatsApp history requires staff authentication."}, status=403)
-    queryset = queryset.order_by("-sent_at", "-id")
+    token = _get_header_token(request)
+    secret = _get_secret()
+    if not secret or token != secret: return JsonResponse({"detail": "Invalid token"}, status=403)
+
+    queryset = WhatsAppMessageLog.objects.all().order_by("-sent_at")
     
     # 1. Filter by Registration
     rid = request.GET.get("registration_id")
@@ -624,9 +632,11 @@ def message_logs(request):
         # Normalize incoming phone for search
         clean_recipient = _norm_digits(recipient_id)
         if clean_recipient:
-            queryset = queryset.filter(recipient_id=clean_recipient)
-        else:
-            queryset = queryset.none()
+            # Match either full number or last 10 digits to be safe with E.164 variations
+            queryset = queryset.filter(
+                Q(recipient_id=clean_recipient) | 
+                Q(recipient_id__endswith=clean_recipient[-10:])
+            )
 
     # 4. Filter by Sender (Multi-number support)
     sender_id = request.GET.get("sender_phone_number_id")
@@ -657,14 +667,12 @@ def message_logs(request):
 @csrf_exempt
 @require_http_methods(["GET"])
 def message_logs_latest(request):
-    queryset = _message_logs_for_user(request)
-    if queryset is None:
-        return JsonResponse({"detail": "WhatsApp history requires staff authentication."}, status=403)
+    token = _get_header_token(request)
+    secret = _get_secret()
+    if not secret or token != secret: return HttpResponseForbidden("invalid token")
 
     registration_id = request.GET.get("registration_id")
-    if not registration_id:
-        return JsonResponse({"detail": "Choose a guest registration."}, status=400)
-    msg_log = queryset.filter(event_registration_id=registration_id).order_by("-sent_at", "-id").first()
+    msg_log = WhatsAppMessageLog.objects.filter(event_registration_id=registration_id).order_by("-sent_at").first()
     if not msg_log: return JsonResponse({"log": None})
 
     return JsonResponse({
